@@ -217,6 +217,39 @@ app.get("/media", async (req, res) => {
   });
 });
 
+// ———————————————— GET /media/list ———————————————— //
+// Returns the raw link list so the bot (which may reach Catbox fine) can download files itself.
+app.get("/media/list", (req, res) => {
+  const name = req.query.name;
+  if (!name || !data.media || !Array.isArray(data.media[name])) {
+    const available = data.media && typeof data.media === "object" ? Object.keys(data.media) : [];
+    return res.status(404).json({
+      error: "Category not found",
+      message: `Media category "${name}" not found`,
+      available
+    });
+  }
+  res.set("Cache-Control", "public, max-age=300");
+  res.json({ name, count: data.media[name].length, data: data.media[name] });
+});
+
+// ———————————————— GET /word ———————————————— //
+// Random word for the word games (enword / bnword). These are top-level string arrays in data.json.
+app.get("/word", (req, res) => {
+  const name = req.query.name;
+  const wordKeys = Object.keys(data).filter(
+    (k) => Array.isArray(data[k]) && data[k].length > 0 && data[k].every((x) => typeof x === "string")
+  );
+  if (!name || !wordKeys.includes(name)) {
+    return res.status(404).json({
+      error: "Category not found",
+      message: `Word list "${name}" not found`,
+      available: wordKeys
+    });
+  }
+  res.json({ data: randomItem(data[name]) });
+});
+
 // ———————————————— GET /quiz ———————————————— //
 app.get("/quiz", (req, res) => {
   const name = req.query.name;
