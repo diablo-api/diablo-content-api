@@ -2,6 +2,7 @@ const express = require("express");
 const cors = require("cors");
 const fs = require("fs");
 const path = require("path");
+const { Readable } = require("stream");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -88,6 +89,25 @@ app.get("/category/count", (req, res) => {
 });
 
 // ———————————————— GET /media ———————————————— //
+// Catbox blocks requests that don't look like a browser, so we send browser-like headers.
+const UPSTREAM_HEADERS = {
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+  "Referer": "https://catbox.moe/",
+  "Accept": "image/*, video/*, */*"
+};
+const UPSTREAM_TIMEOUT_MS = 15000; // time to wait for upstream response headers
+const MAX_ATTEMPTS = 3; // try up to 3 different random links if one fails
+
+function pickRandomLinks(links, count) {
+  const copy = [...new Set(links)];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, count);
+}
+
 app.get("/media", async (req, res) => {
   const name = req.query.name;
   if (!name || !data.media || !data.media[name]) {
@@ -104,40 +124,64 @@ app.get("/media", async (req, res) => {
     return res.json({ data: null, message: "Empty" });
   }
 
-  const url = randomItem(links);
+  const candidates = pickRandomLinks(links, MAX_ATTEMPTS);
+  let lastError = "Unknown error";
+  let lastStatus = 502;
 
-  try {
-    const upstream = await fetch(url, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; diablo-content-api/1.0)"
-      },
-      redirect: "follow"
-    });
+  for (const url of candidates) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
 
-    if (!upstream.ok) {
-      return res.status(upstream.status).json({
-        error: "Upstream error",
-        message: `Upstream returned ${upstream.status}`
+    try {
+      const headers = { ...UPSTREAM_HEADERS };
+      // Forward Range so video seeking works
+      if (req.headers.range) headers["Range"] = req.headers.range;
+
+      const upstream = await fetch(url, {
+        headers,
+        redirect: "follow",
+        signal: controller.signal
       });
-    }
+      clearTimeout(timer); // headers received; don't kill the body stream
 
-    const contentType = upstream.headers.get("content-type") || "application/octet-stream";
-    res.set("Content-Type", contentType);
-    res.set("Cache-Control", "public, max-age=3600");
+      if (!upstream.ok || !upstream.body) {
+        lastStatus = upstream.status || 502;
+        lastError = `Upstream returned ${upstream.status} for ${url}`;
+        console.warn(lastError);
+        try { await upstream.body?.cancel(); } catch (_) {}
+        continue; // try another link
+      }
 
-    const body = upstream.body;
-    if (body) {
-      body.pipe(res);
-    } else {
-      const buffer = await upstream.arrayBuffer();
-      res.send(Buffer.from(buffer));
+      res.status(upstream.status); // 200 or 206
+      res.set("Content-Type", upstream.headers.get("content-type") || "application/octet-stream");
+      for (const h of ["content-length", "content-range", "accept-ranges"]) {
+        const v = upstream.headers.get(h);
+        if (v) res.set(h, v);
+      }
+      res.set("Cache-Control", "public, max-age=3600");
+
+      // Node's fetch returns a Web ReadableStream (no .pipe), so convert it first.
+      const stream = Readable.fromWeb(upstream.body);
+      stream.on("error", () => res.destroy());
+      res.on("close", () => {
+        controller.abort();
+        stream.destroy();
+      });
+      stream.pipe(res);
+      return;
+    } catch (err) {
+      clearTimeout(timer);
+      lastStatus = 502;
+      lastError = err.name === "AbortError" ? `Timeout fetching ${url}` : `${err.message} (${url})`;
+      console.warn(lastError);
     }
-  } catch (err) {
-    res.status(502).json({
-      error: "Proxy error",
-      message: err.message
-    });
   }
+
+  res.status(502).json({
+    error: "Upstream error",
+    message: `All ${candidates.length} attempt(s) failed. Last: ${lastError}`,
+    upstreamStatus: lastStatus
+  });
 });
 
 // ———————————————— GET /quiz ———————————————— //
