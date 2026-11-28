@@ -3,6 +3,10 @@ const cors = require("cors");
 const fs = require("fs");
 const path = require("path");
 const { Readable } = require("stream");
+const dns = require("dns");
+
+// Some hosts have broken IPv6 routes; prefer IPv4 when resolving upstream hosts.
+try { dns.setDefaultResultOrder("ipv4first"); } catch (_) {}
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -99,6 +103,20 @@ const UPSTREAM_HEADERS = {
 const UPSTREAM_TIMEOUT_MS = 15000; // time to wait for upstream response headers
 const MAX_ATTEMPTS = 3; // try up to 3 different random links if one fails
 
+// MEDIA_MODE=proxy    (default) stream the file through this server; if every attempt fails,
+//                     fall back to redirecting the client straight to the Catbox URL.
+// MEDIA_MODE=redirect never proxy, always redirect the client to a random Catbox URL.
+const MEDIA_MODE = (process.env.MEDIA_MODE || "proxy").toLowerCase();
+
+// Node's fetch only says "fetch failed"; the real reason (ECONNRESET, UND_ERR_CONNECT_TIMEOUT,
+// ENOTFOUND, ...) is hidden in err.cause.
+function describeError(err) {
+  if (err.name === "AbortError") return "timeout waiting for upstream";
+  const c = err.cause;
+  if (!c) return err.message;
+  return `${err.message} [${c.code || c.name || "unknown"}${c.message ? ": " + c.message : ""}]`;
+}
+
 function pickRandomLinks(links, count) {
   const copy = [...new Set(links)];
   for (let i = copy.length - 1; i > 0; i--) {
@@ -125,8 +143,14 @@ app.get("/media", async (req, res) => {
   }
 
   const candidates = pickRandomLinks(links, MAX_ATTEMPTS);
+  const attempts = []; // for ?debug=1
   let lastError = "Unknown error";
   let lastStatus = 502;
+
+  if (MEDIA_MODE === "redirect" && req.query.debug !== "1") {
+    res.set("Cache-Control", "no-store");
+    return res.redirect(302, candidates[0]);
+  }
 
   for (const url of candidates) {
     const controller = new AbortController();
@@ -147,6 +171,7 @@ app.get("/media", async (req, res) => {
       if (!upstream.ok || !upstream.body) {
         lastStatus = upstream.status || 502;
         lastError = `Upstream returned ${upstream.status} for ${url}`;
+        attempts.push({ url, error: `HTTP ${upstream.status}` });
         console.warn(lastError);
         try { await upstream.body?.cancel(); } catch (_) {}
         continue; // try another link
@@ -172,15 +197,23 @@ app.get("/media", async (req, res) => {
     } catch (err) {
       clearTimeout(timer);
       lastStatus = 502;
-      lastError = err.name === "AbortError" ? `Timeout fetching ${url}` : `${err.message} (${url})`;
+      lastError = `${describeError(err)} (${url})`;
+      attempts.push({ url, error: describeError(err) });
       console.warn(lastError);
     }
+  }
+
+  // Proxy couldn't reach upstream (e.g. host IP blocked). Let the client try directly.
+  if (req.query.debug !== "1") {
+    res.set("Cache-Control", "no-store");
+    return res.redirect(302, candidates[0]);
   }
 
   res.status(502).json({
     error: "Upstream error",
     message: `All ${candidates.length} attempt(s) failed. Last: ${lastError}`,
-    upstreamStatus: lastStatus
+    upstreamStatus: lastStatus,
+    attempts
   });
 });
 
